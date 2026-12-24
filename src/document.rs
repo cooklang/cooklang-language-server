@@ -1,5 +1,5 @@
 use cooklang::error::SourceDiag;
-use cooklang::{CooklangParser, Extensions, Recipe};
+use cooklang::{Converter, CooklangParser, Extensions, Recipe};
 use tower_lsp::lsp_types::Url;
 
 use crate::utils::line_index::LineIndex;
@@ -21,6 +21,19 @@ pub struct Document {
 #[derive(Debug, Clone)]
 pub struct ParseResult {
     pub recipe: Recipe,
+}
+
+/// A parser that knows no units.
+///
+/// `ADVANCED_UNITS` checks units against the converter's table. Ours is empty
+/// (see `bundled_units` in Cargo.toml), so with it every timer unit would be
+/// an error. The empty converter is explicit because `Converter::default()`
+/// has units whenever another crate in the build enables `bundled_units`.
+fn parser() -> CooklangParser {
+    CooklangParser::new(
+        Extensions::all() - Extensions::ADVANCED_UNITS,
+        Converter::empty(),
+    )
 }
 
 impl Document {
@@ -47,8 +60,7 @@ impl Document {
     }
 
     fn reparse(&mut self) {
-        let parser = CooklangParser::new(Extensions::all(), Default::default());
-        let result = parser.parse(&self.content);
+        let result = parser().parse(&self.content);
 
         // Get errors and warnings from the report
         let report = result.report();
@@ -60,5 +72,38 @@ impl Document {
             .output()
             .cloned()
             .map(|recipe| ParseResult { recipe });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn problems(content: &str) -> Vec<String> {
+        let uri = Url::parse("file:///recipe.cook").unwrap();
+        let doc = Document::new(uri, 1, content.to_string());
+        doc.parse_errors
+            .iter()
+            .chain(&doc.parse_warnings)
+            .map(|diag| diag.message.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn timer_units_are_not_reported_as_unknown() {
+        for unit in ["minutes", "min", "hours", "seconds", "days", "heures"] {
+            let content = format!("Bake for ~{{20%{unit}}}.\n");
+            assert_eq!(problems(&content), Vec::<String>::new(), "{unit}");
+        }
+        assert_eq!(
+            problems("Boil @pasta{1%kg} for ~pasta{8-10%minutes}.\n"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn real_mistakes_are_still_reported() {
+        assert!(!problems("Rest for ~{}.\n").is_empty());
+        assert!(!problems("Add @salt{1%}.\n").is_empty());
     }
 }
