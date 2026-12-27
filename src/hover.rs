@@ -18,15 +18,9 @@ pub fn get_hover(doc: &Document, params: &HoverParams) -> Option<Hover> {
     let (element_type, element_text) = find_element_at_offset(content, offset)?;
 
     let hover_text = match element_type {
-        ElementType::Ingredient => {
-            // Find the ingredient in the parsed recipe
-            let name = extract_name(&element_text);
-            for ingredient in &parse_result.recipe.ingredients {
-                if ingredient.name.eq_ignore_ascii_case(&name) {
-                    return Some(create_hover(format_ingredient_hover(ingredient)));
-                }
-            }
-            format!("**Ingredient:** {}", name)
+        ElementType::Ingredient(index) => {
+            let ingredient = parse_result.recipe.ingredients.get(index)?;
+            format_ingredient_hover(ingredient, &element_text)
         }
         ElementType::Cookware => {
             let name = extract_name(&element_text);
@@ -68,7 +62,7 @@ pub fn get_hover(doc: &Document, params: &HoverParams) -> Option<Hover> {
 
 #[derive(Debug)]
 enum ElementType {
-    Ingredient,
+    Ingredient(usize),
     Cookware,
     Timer,
     Section,
@@ -106,7 +100,15 @@ fn find_element_at_offset(content: &str, offset: usize) -> Option<(ElementType, 
     let components = scan_components(content);
     let component = component_at(&components, offset)?;
     let elem_type = match component.kind {
-        ComponentKind::Ingredient => ElementType::Ingredient,
+        ComponentKind::Ingredient => {
+            // Analysis keeps source order but strips directories from recipe names.
+            let index = components
+                .iter()
+                .take_while(|c| c.span.start() < component.span.start())
+                .filter(|c| c.kind == ComponentKind::Ingredient)
+                .count();
+            ElementType::Ingredient(index)
+        }
         ComponentKind::Cookware => ElementType::Cookware,
         ComponentKind::Timer => ElementType::Timer,
     };
@@ -129,10 +131,15 @@ fn create_hover(text: String) -> Hover {
     }
 }
 
-fn format_ingredient_hover(ingredient: &cooklang::model::Ingredient) -> String {
+fn format_ingredient_hover(ingredient: &cooklang::model::Ingredient, name: &str) -> String {
     let mut parts = Vec::new();
 
-    parts.push(format!("**Ingredient:** {}", ingredient.name));
+    let label = if ingredient.reference.is_some() || ingredient.modifiers().is_recipe() {
+        "Recipe"
+    } else {
+        "Ingredient"
+    };
+    parts.push(format!("**{label}:** {name}"));
 
     if let Some(ref quantity) = ingredient.quantity {
         parts.push(format!("**Quantity:** {}", quantity));
@@ -184,11 +191,11 @@ mod tests {
     use tower_lsp::lsp_types::{Position, TextDocumentIdentifier, TextDocumentPositionParams, Url};
 
     fn hover_at(content: &str, cursor: usize) -> String {
-        let doc = Document::new(
-            Url::parse("file:///test.cook").unwrap(),
-            1,
-            content.to_string(),
-        );
+        hover_in("file:///test.cook", content, cursor)
+    }
+
+    fn hover_in(uri: &str, content: &str, cursor: usize) -> String {
+        let doc = Document::new(Url::parse(uri).unwrap(), 1, content.to_string());
         let line_index = &doc.line_index;
         let (line, character) = line_index.line_col(cursor as u32);
         let params = HoverParams {
@@ -204,6 +211,42 @@ mod tests {
             HoverContents::Markup(m) => m.value,
             _ => panic!("expected markup hover"),
         }
+    }
+
+    #[test]
+    fn hover_recipe_reference_in_menu_and_cook() {
+        for uri in ["file:///week.menu", "file:///test.cook"] {
+            assert_eq!(
+                hover_in(uri, "@./mains/red soup{}", 4),
+                "**Recipe:** ./mains/red soup",
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn hover_distinguishes_references_from_same_named_ingredients() {
+        let content = "@stock{1%cup} in #pot{} with @@stock{2%cup} and @./stock{3%cup}";
+        assert_eq!(
+            hover_at(content, content.find("@@").unwrap()),
+            "**Recipe:** stock\n\n**Quantity:** 2 cup"
+        );
+        assert_eq!(
+            hover_at(content, content.find("@./").unwrap()),
+            "**Recipe:** ./stock\n\n**Quantity:** 3 cup"
+        );
+    }
+
+    #[test]
+    fn hover_preserves_quantity_and_note() {
+        assert_eq!(
+            hover_at("@salt{1%tsp}(fine)", 2),
+            "**Ingredient:** salt\n\n**Quantity:** 1 tsp\n\n**Note:** fine"
+        );
+        assert_eq!(
+            hover_at("@../stock{2%cup}(warm)", 4),
+            "**Recipe:** ../stock\n\n**Quantity:** 2 cup\n\n**Note:** warm"
+        );
     }
 
     #[test]
