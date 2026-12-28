@@ -6,7 +6,9 @@ use tower_lsp::lsp_types::{
 };
 
 use crate::document::Document;
+use crate::highlight::is_plain;
 use crate::state::ServerState;
+use crate::utils::components::{scan_components, ComponentKind};
 use crate::utils::position::position_to_offset;
 
 /// Parse unit pairs from embedded data (format: "short = long")
@@ -57,13 +59,17 @@ pub fn get_completions(
     workspace_root: Option<&Path>,
 ) -> Option<CompletionResponse> {
     let offset = position_to_offset(params.text_document_position.position, &doc.line_index);
-    let text_before = &doc.content[..offset.min(doc.content.len())];
+    let offset = offset.min(doc.content.len());
+    if is_plain(&doc.content, offset) {
+        return None;
+    }
+    let text_before = &doc.content[..offset];
 
     let context = find_completion_context(text_before)?;
 
     let items = match context {
-        CompletionContext::Ingredient(prefix) => complete_ingredients(&prefix, doc, state),
-        CompletionContext::Cookware(prefix) => complete_cookware(&prefix, doc),
+        CompletionContext::Ingredient(prefix) => complete_ingredients(&prefix, doc, offset, state),
+        CompletionContext::Cookware(prefix) => complete_cookware(&prefix, doc, offset),
         CompletionContext::Timer => complete_timer_units(),
         CompletionContext::Unit(prefix) => complete_units(&prefix),
         CompletionContext::Quantity => complete_quantity_snippets(),
@@ -74,8 +80,7 @@ pub fn get_completions(
                 // boundaries, so without an explicit range the client can't
                 // match or place completions correctly).
                 let after_at_offset = offset - prefix.len();
-                let (line, utf8_col) = doc.line_index.line_col(after_at_offset as u32);
-                let utf16_col = doc.line_index.utf8_to_utf16_col(line, utf8_col);
+                let (line, utf16_col) = doc.line_index.line_utf16_col(after_at_offset as u32);
                 let replace_range = Range {
                     start: Position {
                         line,
@@ -187,48 +192,68 @@ fn find_completion_context(text: &str) -> Option<CompletionContext> {
     None
 }
 
-fn complete_ingredients(prefix: &str, doc: &Document, state: &ServerState) -> Vec<CompletionItem> {
-    let mut items = Vec::new();
+/// The names `text` already gives its ingredients or cookware, each once, in
+/// order. They come from the parser's events and not from the finished recipe,
+/// which a single mistake in the text takes away. The component being typed at
+/// `cursor` and links to recipes are left out.
+fn names_in(text: &str, kind: ComponentKind, cursor: Option<usize>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for component in scan_components(text) {
+        let is_typed =
+            cursor.is_some_and(|c| component.span.start() < c && c <= component.span.end());
+        let name = component.name;
+        if component.kind == kind
+            && !is_typed
+            && !name.is_empty()
+            && !name.starts_with("./")
+            && !name.starts_with("../")
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn complete_ingredients(
+    prefix: &str,
+    doc: &Document,
+    cursor: usize,
+    state: &ServerState,
+) -> Vec<CompletionItem> {
+    let mut items: Vec<CompletionItem> = Vec::new();
     let prefix_lower = prefix.to_lowercase();
 
-    // Add existing ingredients from current document (highest priority)
-    if let Some(ref result) = doc.parse_result {
-        for ingredient in &result.recipe.ingredients {
-            let name = &ingredient.name;
-            if name.to_lowercase().starts_with(&prefix_lower) {
+    let mut add_names = |names: Vec<String>, detail: &str| {
+        for name in names {
+            if name.to_lowercase().starts_with(&prefix_lower)
+                && !items.iter().any(|i| i.label == name)
+            {
                 items.push(CompletionItem {
-                    label: name.clone(),
-                    kind: Some(CompletionItemKind::VARIABLE),
-                    detail: Some("Ingredient (from recipe)".into()),
                     insert_text: Some(format!("{}{{$0}}", name)),
+                    label: name,
+                    kind: Some(CompletionItemKind::VARIABLE),
+                    detail: Some(detail.into()),
                     insert_text_format: Some(InsertTextFormat::SNIPPET),
                     ..Default::default()
                 });
             }
         }
-    }
+    };
+
+    // Add existing ingredients from current document (highest priority)
+    add_names(
+        names_in(&doc.content, ComponentKind::Ingredient, Some(cursor)),
+        "Ingredient (from recipe)",
+    );
 
     // Add from other open documents in workspace
     for entry in state.documents.iter() {
-        if entry.key() == &doc.uri {
-            continue;
-        }
-        if let Some(ref result) = entry.value().parse_result {
-            for ingredient in &result.recipe.ingredients {
-                let name = &ingredient.name;
-                if name.to_lowercase().starts_with(&prefix_lower)
-                    && !items.iter().any(|i| &i.label == name)
-                {
-                    items.push(CompletionItem {
-                        label: name.clone(),
-                        kind: Some(CompletionItemKind::VARIABLE),
-                        detail: Some("Ingredient (from workspace)".into()),
-                        insert_text: Some(format!("{}{{$0}}", name)),
-                        insert_text_format: Some(InsertTextFormat::SNIPPET),
-                        ..Default::default()
-                    });
-                }
-            }
+        if entry.key() != &doc.uri {
+            add_names(
+                names_in(&entry.value().content, ComponentKind::Ingredient, None),
+                "Ingredient (from workspace)",
+            );
         }
     }
 
@@ -411,24 +436,21 @@ fn complete_recipe_references(
         .collect()
 }
 
-fn complete_cookware(prefix: &str, doc: &Document) -> Vec<CompletionItem> {
+fn complete_cookware(prefix: &str, doc: &Document, cursor: usize) -> Vec<CompletionItem> {
     let mut items = Vec::new();
     let prefix_lower = prefix.to_lowercase();
 
     // Add existing cookware from document
-    if let Some(ref result) = doc.parse_result {
-        for cookware in &result.recipe.cookware {
-            let name = &cookware.name;
-            if name.to_lowercase().starts_with(&prefix_lower) {
-                items.push(CompletionItem {
-                    label: name.clone(),
-                    kind: Some(CompletionItemKind::CLASS),
-                    detail: Some("Cookware (from recipe)".into()),
-                    insert_text: Some(format!("{}{{$0}}", name)),
-                    insert_text_format: Some(InsertTextFormat::SNIPPET),
-                    ..Default::default()
-                });
-            }
+    for name in names_in(&doc.content, ComponentKind::Cookware, Some(cursor)) {
+        if name.to_lowercase().starts_with(&prefix_lower) {
+            items.push(CompletionItem {
+                insert_text: Some(format!("{}{{$0}}", name)),
+                label: name,
+                kind: Some(CompletionItemKind::CLASS),
+                detail: Some("Cookware (from recipe)".into()),
+                insert_text_format: Some(InsertTextFormat::SNIPPET),
+                ..Default::default()
+            });
         }
     }
 
@@ -520,6 +542,91 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+    use tower_lsp::lsp_types::{TextDocumentIdentifier, TextDocumentPositionParams, Url};
+
+    /// The labels suggested at the end of `text`, with `others` open too.
+    fn labels_with(text: &str, others: &[&str]) -> Vec<String> {
+        let state = ServerState::new();
+        for (i, other) in others.iter().enumerate() {
+            let uri = Url::parse(&format!("file:///other{i}.cook")).unwrap();
+            state.open_document(uri, 1, other.to_string());
+        }
+        let uri = Url::parse("file:///test.cook").unwrap();
+        let doc = Document::new(uri.clone(), 1, text.to_string());
+        let (line, character) = doc.line_index.line_utf16_col(text.len() as u32);
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position { line, character },
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
+        match get_completions(&doc, &params, &state, None) {
+            Some(CompletionResponse::List(list)) => {
+                list.items.into_iter().map(|i| i.label).collect()
+            }
+            Some(CompletionResponse::Array(_)) => panic!("expected a list"),
+            None => vec![],
+        }
+    }
+
+    fn labels(text: &str) -> Vec<String> {
+        labels_with(text, &[])
+    }
+
+    #[test]
+    fn a_mistake_in_the_text_does_not_stop_its_names() {
+        assert_eq!(labels("Use @quinoa{} and @{} and @qu"), ["quinoa"]);
+        assert_eq!(labels("Heat #tagine{} for ~{} in #tag"), ["tagine"]);
+        assert_eq!(
+            labels_with("Add @qu", &["Cook @quinoa{} with @{}"]),
+            ["quinoa"]
+        );
+    }
+
+    #[test]
+    fn the_word_being_typed_is_not_suggested() {
+        assert_eq!(labels("Add @zzq"), Vec::<String>::new());
+        assert_eq!(labels("Heat #zzq"), Vec::<String>::new());
+        // Used elsewhere too, it is.
+        assert_eq!(labels("Add @zzq{1} then @zzq"), ["zzq"]);
+    }
+
+    #[test]
+    fn a_name_is_suggested_once() {
+        assert_eq!(labels("@quinoa{1}, @quinoa{2}, @qu"), ["quinoa"]);
+        assert_eq!(labels("#tagine{}, #tagine{}, #tag"), ["tagine"]);
+    }
+
+    #[test]
+    fn a_linked_recipe_is_not_an_ingredient() {
+        assert_eq!(
+            labels("Pour @./Sauces/Zabaione{} on @z"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn nothing_is_suggested_in_comments_and_front_matter() {
+        assert_eq!(labels("Mix @salt{} -- not @sa"), Vec::<String>::new());
+        assert_eq!(labels("Mix @salt{} [- not @sa"), Vec::<String>::new());
+
+        let text = "---\nauthor: me@sa\n---\n@salt{}";
+        let uri = Url::parse("file:///test.cook").unwrap();
+        let doc = Document::new(uri.clone(), 1, text.to_string());
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(1, 13),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        };
+        assert!(get_completions(&doc, &params, &ServerState::new(), None).is_none());
+    }
 
     #[test]
     fn test_context_recipe_reference_dot() {
