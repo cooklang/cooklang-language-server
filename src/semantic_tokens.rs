@@ -224,7 +224,7 @@ mod tests {
             read("---\ntitle: Щи\n---\n"),
             own(&[
                 ("---", TOKEN_METADATA_KEY),
-                ("title", TOKEN_METADATA_KEY),
+                ("title:", TOKEN_METADATA_KEY),
                 ("Щи", TOKEN_METADATA_VALUE),
                 ("---", TOKEN_METADATA_KEY),
             ])

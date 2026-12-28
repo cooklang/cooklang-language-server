@@ -32,7 +32,8 @@ pub enum HighlightKind {
     Section,
     /// A meal's name in a meal plan, with its colon: `Breakfast:`.
     Meal,
-    /// A key of the front matter or of a `>>` line, and the `---` fences.
+    /// A key of the front matter or of a `>>` line with its colon, and the
+    /// `---` fences.
     FrontMatterKey,
     FrontMatterValue,
     Comment,
@@ -108,7 +109,9 @@ pub fn highlight(text: &str, document: DocumentKind, extensions: Extensions) -> 
             Event::Metadata { key, value } => {
                 let line = line_at(text, key.span().start());
                 last = line.end;
-                parts.add(line.start..key.span().end(), HighlightKind::FrontMatterKey);
+                let end = key.span().end();
+                let colon = text[end..line.end].find(':').map_or(0, |at| at + 1);
+                parts.add(line.start..end + colon, HighlightKind::FrontMatterKey);
                 parts.add(value.span().range(), HighlightKind::FrontMatterValue);
             }
             _ => {}
@@ -336,9 +339,9 @@ impl Parts<'_> {
                 .or_else(|| content.ends_with(':').then(|| content.len() - 1));
             match colon {
                 Some(colon) => {
-                    let colon = range.start + colon;
-                    self.push(range.start..colon, HighlightKind::FrontMatterKey);
-                    self.push(colon + 1..range.end, HighlightKind::FrontMatterValue);
+                    let value = range.start + colon + 1;
+                    self.push(range.start..value, HighlightKind::FrontMatterKey);
+                    self.push(value..range.end, HighlightKind::FrontMatterValue);
                 }
                 None => self.push(range, HighlightKind::FrontMatterValue),
             }
@@ -434,12 +437,12 @@ mod tests {
             ),
             [
                 ("---", FrontMatterKey),
-                ("title", FrontMatterKey),
+                ("title:", FrontMatterKey),
                 ("Week @home", FrontMatterValue),
                 ("# mine", Comment),
-                ("tags", FrontMatterKey),
+                ("tags:", FrontMatterKey),
                 ("- quick", FrontMatterValue),
-                ("source", FrontMatterKey),
+                ("source:", FrontMatterKey),
                 ("https://a.b", FrontMatterValue),
                 ("---", FrontMatterKey),
                 ("@salt", Ingredient),
@@ -448,10 +451,23 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_brace_shows() {
+        // As the parser reads it: up to the next brace, or the first word alone.
+        assert_eq!(
+            parts("Heat a #large pan{ for ~{5%min}")[0],
+            ("#large pan{", Cookware)
+        );
+        assert_eq!(
+            parts("Heat a #large pan{ for a while"),
+            [("#large", Cookware)]
+        );
+    }
+
+    #[test]
     fn old_metadata_lines_have_keys_and_values() {
         assert_eq!(
             parts(">> servings: 4\n"),
-            [(">> servings", FrontMatterKey), ("4", FrontMatterValue)]
+            [(">> servings:", FrontMatterKey), ("4", FrontMatterValue)]
         );
     }
 
@@ -497,7 +513,7 @@ mod tests {
             parts_of(text, DocumentKind::Menu, Extensions::empty()),
             [
                 ("---", FrontMatterKey),
-                ("title", FrontMatterKey),
+                ("title:", FrontMatterKey),
                 ("Week", FrontMatterValue),
                 ("---", FrontMatterKey),
                 ("==Monday (2026-12-28)==", Section),
