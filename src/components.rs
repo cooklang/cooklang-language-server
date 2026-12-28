@@ -27,12 +27,20 @@ pub struct Component {
     pub span: Span,
     /// Parsed, trimmed name. Empty for an unnamed timer (e.g. `~{10%min}`).
     pub name: String,
+    /// Where the name is, in bytes; the whole of an unnamed timer.
+    pub name_span: Span,
 }
 
 /// Scans `content` with the Cooklang parser and returns every ingredient,
 /// cookware and timer in source order, each with its byte span.
+#[cfg(any(feature = "server", test))]
 pub fn scan_components(content: &str) -> Vec<Component> {
-    let parser = PullParser::new(content, Extensions::all());
+    scan(content, Extensions::all())
+}
+
+/// [`scan_components`] for a parser with these `extensions`.
+pub fn scan(content: &str, extensions: Extensions) -> Vec<Component> {
+    let parser = PullParser::new(content, extensions);
     let mut components = Vec::new();
 
     for event in parser {
@@ -42,6 +50,7 @@ pub fn scan_components(content: &str) -> Vec<Component> {
                 Component {
                     kind: ComponentKind::Ingredient,
                     span,
+                    name_span: located.name.span(),
                     name: located.into_inner().name.text_trimmed().into_owned(),
                 }
             }
@@ -50,11 +59,13 @@ pub fn scan_components(content: &str) -> Vec<Component> {
                 Component {
                     kind: ComponentKind::Cookware,
                     span,
+                    name_span: located.name.span(),
                     name: located.into_inner().name.text_trimmed().into_owned(),
                 }
             }
             Event::Timer(located) => {
                 let span = located.span();
+                let name_span = located.name.as_ref().map_or(span, |n| n.span());
                 let name = located
                     .into_inner()
                     .name
@@ -64,6 +75,7 @@ pub fn scan_components(content: &str) -> Vec<Component> {
                     kind: ComponentKind::Timer,
                     span,
                     name,
+                    name_span,
                 }
             }
             _ => continue,
@@ -74,7 +86,36 @@ pub fn scan_components(content: &str) -> Vec<Component> {
     components
 }
 
+/// The names `text` already gives its ingredients or cookware, each once, in
+/// order. They come from the parser's events and not from the finished recipe,
+/// which a single mistake in the text takes away. The component being typed at
+/// `cursor` and links to recipes are left out.
+pub fn names_in(
+    text: &str,
+    extensions: Extensions,
+    kind: ComponentKind,
+    cursor: Option<usize>,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for component in scan(text, extensions) {
+        let is_typed =
+            cursor.is_some_and(|c| component.span.start() < c && c <= component.span.end());
+        let name = component.name;
+        if component.kind == kind
+            && !is_typed
+            && !name.is_empty()
+            && !name.starts_with("./")
+            && !name.starts_with("../")
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// Returns the component whose span contains the byte `offset`, if any.
+#[cfg(any(feature = "server", test))]
 pub fn component_at(components: &[Component], offset: usize) -> Option<&Component> {
     components
         .iter()

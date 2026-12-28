@@ -3,6 +3,7 @@ use cooklang::{Converter, CooklangParser, Extensions, Recipe};
 use tower_lsp::lsp_types::Url;
 
 use crate::utils::line_index::LineIndex;
+use crate::DocumentKind;
 
 /// Represents a parsed Cooklang document
 #[derive(Debug)]
@@ -50,6 +51,14 @@ impl Document {
         };
         doc.reparse();
         doc
+    }
+
+    pub fn kind(&self) -> DocumentKind {
+        if self.uri.path().ends_with(".menu") {
+            DocumentKind::Menu
+        } else {
+            DocumentKind::Recipe
+        }
     }
 
     pub fn update(&mut self, version: i32, content: String) {

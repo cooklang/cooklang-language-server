@@ -1,0 +1,11 @@
+[bindings.kotlin]
+package_name = "org.cooklang.editor"
+generate_immutable_records = true
+android = true
+# Without this the bindings call `Reference.reachabilityFence`, which needs API 28.
+java_8_compatible = true
+
+[bindings.swift]
+ffi_module_name = "CooklangEditorSupportFFI"
+module_name = "CooklangEditorSupport"
+generate_immutable_records = true

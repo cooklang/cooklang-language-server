@@ -5,11 +5,12 @@ use tower_lsp::lsp_types::{
     CompletionTextEdit, Documentation, InsertTextFormat, Position, Range, TextEdit,
 };
 
+use crate::components::{names_in, ComponentKind};
 use crate::document::Document;
 use crate::highlight::is_plain;
 use crate::state::ServerState;
-use crate::utils::components::{scan_components, ComponentKind};
 use crate::utils::position::position_to_offset;
+use cooklang::Extensions;
 
 /// Parse unit pairs from embedded data (format: "short = long")
 fn parse_unit_pairs(data: &'static str) -> Vec<(&'static str, &'static str)> {
@@ -192,29 +193,6 @@ fn find_completion_context(text: &str) -> Option<CompletionContext> {
     None
 }
 
-/// The names `text` already gives its ingredients or cookware, each once, in
-/// order. They come from the parser's events and not from the finished recipe,
-/// which a single mistake in the text takes away. The component being typed at
-/// `cursor` and links to recipes are left out.
-fn names_in(text: &str, kind: ComponentKind, cursor: Option<usize>) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for component in scan_components(text) {
-        let is_typed =
-            cursor.is_some_and(|c| component.span.start() < c && c <= component.span.end());
-        let name = component.name;
-        if component.kind == kind
-            && !is_typed
-            && !name.is_empty()
-            && !name.starts_with("./")
-            && !name.starts_with("../")
-            && !names.contains(&name)
-        {
-            names.push(name);
-        }
-    }
-    names
-}
-
 fn complete_ingredients(
     prefix: &str,
     doc: &Document,
@@ -243,7 +221,12 @@ fn complete_ingredients(
 
     // Add existing ingredients from current document (highest priority)
     add_names(
-        names_in(&doc.content, ComponentKind::Ingredient, Some(cursor)),
+        names_in(
+            &doc.content,
+            Extensions::all(),
+            ComponentKind::Ingredient,
+            Some(cursor),
+        ),
         "Ingredient (from recipe)",
     );
 
@@ -251,7 +234,12 @@ fn complete_ingredients(
     for entry in state.documents.iter() {
         if entry.key() != &doc.uri {
             add_names(
-                names_in(&entry.value().content, ComponentKind::Ingredient, None),
+                names_in(
+                    &entry.value().content,
+                    Extensions::all(),
+                    ComponentKind::Ingredient,
+                    None,
+                ),
                 "Ingredient (from workspace)",
             );
         }
@@ -441,7 +429,12 @@ fn complete_cookware(prefix: &str, doc: &Document, cursor: usize) -> Vec<Complet
     let prefix_lower = prefix.to_lowercase();
 
     // Add existing cookware from document
-    for name in names_in(&doc.content, ComponentKind::Cookware, Some(cursor)) {
+    for name in names_in(
+        &doc.content,
+        Extensions::all(),
+        ComponentKind::Cookware,
+        Some(cursor),
+    ) {
         if name.to_lowercase().starts_with(&prefix_lower) {
             items.push(CompletionItem {
                 insert_text: Some(format!("{}{{$0}}", name)),

@@ -7,14 +7,31 @@ description = "Language Server Protocol implementation for Cooklang"
 repository = "https://github.com/cooklang/cooklang-language-server"
 keywords = ["cooklang", "lsp", "language-server", "recipes"]
 categories = ["development-tools", "text-editors"]
+# The Swift and Android packages live in the same repo.
+exclude = ["/Package.swift", "/Sources", "/android", "/scripts", "/tests/swift", "/uniffi.toml"]
+
+[features]
+# `core` (highlighting and suggestions, plain Rust, no LSP and no disk) is always
+# there. The server is on by default; the apps build without it:
+# `--no-default-features --features ffi`.
+default = ["server"]
+server = [
+    "dep:tower-lsp",
+    "dep:tokio",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:thiserror",
+    "dep:anyhow",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+    "dep:dashmap",
+    "dep:text-size",
+]
+# Swift and Kotlin bindings.
+ffi = ["dep:uniffi"]
+cli = ["ffi", "uniffi/cli"]
 
 [dependencies]
-# LSP
-tower-lsp = "0.20"
-
-# Async runtime
-tokio = { version = "1", features = ["full"] }
-
 # Cooklang
 # We only parse and diagnose: the parser, model, error types and aisle config.
 # bundled_units (on by default) builds the unit database and is unused here -
@@ -24,25 +41,35 @@ tokio = { version = "1", features = ["full"] }
 # then builds one copy of the parser, not two.
 cooklang = { version = ">=0.23, <0.25", default-features = false, features = ["aisle"] }
 
+# Matching names whatever their accents
+unicode-normalization = "0.1"
+
+# Bindings
+uniffi = { version = "0.33", optional = true }
+
+# LSP
+tower-lsp = { version = "0.20", optional = true }
+
+# Async runtime
+tokio = { version = "1", features = ["full"], optional = true }
+
 # Serialization
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"], optional = true }
+serde_json = { version = "1.0", optional = true }
 
 # Error handling
-thiserror = "2"
-anyhow = "1.0"
+thiserror = { version = "2", optional = true }
+anyhow = { version = "1.0", optional = true }
 
 # Logging
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
 # Utilities
-dashmap = "6"
-ropey = "1.6"
+dashmap = { version = "6", optional = true }
 
 # Text handling
-text-size = "1.1"
-nohash-hasher = "0.2"
+text-size = { version = "1.1", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -51,6 +78,12 @@ tokio-test = "0.4"
 [[bin]]
 name = "cooklang-lsp"
 path = "src/main.rs"
+required-features = ["server"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["cli"]
 
 [profile.release]
 lto = true

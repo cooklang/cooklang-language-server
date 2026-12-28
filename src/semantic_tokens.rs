@@ -101,7 +101,7 @@ fn token_type(kind: HighlightKind) -> u32 {
         HighlightKind::Amount => TOKEN_QUANTITY,
         HighlightKind::Unit => TOKEN_UNIT,
         HighlightKind::Note | HighlightKind::Comment => TOKEN_COMMENT,
-        HighlightKind::Section => TOKEN_SECTION,
+        HighlightKind::Section | HighlightKind::Meal => TOKEN_SECTION,
         HighlightKind::FrontMatterKey => TOKEN_METADATA_KEY,
         HighlightKind::FrontMatterValue => TOKEN_METADATA_VALUE,
     }
@@ -109,7 +109,7 @@ fn token_type(kind: HighlightKind) -> u32 {
 
 pub fn get_semantic_tokens(doc: &Document) -> Vec<SemanticToken> {
     let mut builder = TokenBuilder::new();
-    for Highlight { range, kind } in highlight(&doc.content, Extensions::all()) {
+    for Highlight { range, kind } in highlight(&doc.content, doc.kind(), Extensions::all()) {
         // A token may not run over a line's end.
         let mut start = range.start;
         for part in doc.content[range].split_inclusive('\n') {
