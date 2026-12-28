@@ -58,3 +58,26 @@ fn convert_source_diag(
         ..Default::default()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower_lsp::lsp_types::Url;
+
+    #[test]
+    fn columns_count_utf16_after_non_ascii_text() {
+        let text = "Жарить @{}\n";
+        let uri = Url::parse("file:///test.cook").unwrap();
+        let doc = Document::new(uri, 1, text.to_string());
+        let columns: Vec<_> = get_diagnostics(&doc)
+            .iter()
+            .map(|d| (d.range.start.character, d.range.end.character))
+            .collect();
+        assert!(!columns.is_empty());
+        for (start, end) in columns {
+            // "@{}" is columns 7 to 10; in bytes it would be 13 to 16.
+            assert!((7..=10).contains(&start), "start {start}");
+            assert!((7..=10).contains(&end), "end {end}");
+        }
+    }
+}

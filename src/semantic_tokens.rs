@@ -3,23 +3,20 @@ use tower_lsp::lsp_types::{
     SemanticTokensLegend, SemanticTokensOptions, SemanticTokensServerCapabilities,
 };
 
-use std::collections::HashMap;
+use cooklang::Extensions;
 
 use crate::document::Document;
-use crate::utils::components::{scan_components, ComponentKind};
+use crate::highlight::{highlight, Highlight, HighlightKind};
 
 // Token type indices
 const TOKEN_INGREDIENT: u32 = 0;
 const TOKEN_COOKWARE: u32 = 1;
 const TOKEN_TIMER: u32 = 2;
-#[allow(dead_code)]
-const TOKEN_QUANTITY: u32 = 3; // Reserved for future use
-#[allow(dead_code)]
-const TOKEN_UNIT: u32 = 4; // Reserved for future use
+const TOKEN_QUANTITY: u32 = 3;
+const TOKEN_UNIT: u32 = 4;
 const TOKEN_COMMENT: u32 = 5;
 const TOKEN_METADATA_KEY: u32 = 6;
-#[allow(dead_code)]
-const TOKEN_METADATA_VALUE: u32 = 7; // Reserved for future use
+const TOKEN_METADATA_VALUE: u32 = 7;
 const TOKEN_SECTION: u32 = 8;
 
 pub const TOKEN_TYPES: &[SemanticTokenType] = &[
@@ -96,164 +93,33 @@ impl TokenBuilder {
     }
 }
 
-/// Advances a `char_indices` iterator until the next character starts at or
-/// after `end` (a byte offset).
-fn advance_to(chars: &mut std::iter::Peekable<std::str::CharIndices>, end: usize) {
-    while let Some(&(i, _)) = chars.peek() {
-        if i >= end {
-            break;
-        }
-        chars.next();
+fn token_type(kind: HighlightKind) -> u32 {
+    match kind {
+        HighlightKind::Ingredient => TOKEN_INGREDIENT,
+        HighlightKind::Cookware => TOKEN_COOKWARE,
+        HighlightKind::Timer => TOKEN_TIMER,
+        HighlightKind::Amount => TOKEN_QUANTITY,
+        HighlightKind::Unit => TOKEN_UNIT,
+        HighlightKind::Note | HighlightKind::Comment => TOKEN_COMMENT,
+        HighlightKind::Section => TOKEN_SECTION,
+        HighlightKind::FrontMatterKey => TOKEN_METADATA_KEY,
+        HighlightKind::FrontMatterValue => TOKEN_METADATA_VALUE,
     }
 }
 
 pub fn get_semantic_tokens(doc: &Document) -> Vec<SemanticToken> {
     let mut builder = TokenBuilder::new();
-    let content = &doc.content;
-    let line_index = &doc.line_index;
-
-    // Components (ingredients, cookware, timers) come straight from the parser
-    // so their spans match how the recipe parses, keyed by their start offset.
-    let components: HashMap<usize, _> = scan_components(content)
-        .into_iter()
-        .map(|c| (c.span.start(), c))
-        .collect();
-
-    // Scan through the document and identify tokens
-    let mut chars = content.char_indices().peekable();
-
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            // Ingredient (@), cookware (#) and timer (~) — use the parser span.
-            '@' | '#' | '~' => {
-                if let Some(component) = components.get(&idx) {
-                    let end = component.span.end();
-                    advance_to(&mut chars, end);
-
-                    let token_type = match component.kind {
-                        ComponentKind::Ingredient => TOKEN_INGREDIENT,
-                        ComponentKind::Cookware => TOKEN_COOKWARE,
-                        ComponentKind::Timer => TOKEN_TIMER,
-                    };
-                    let (line, col) = line_index.line_col(idx as u32);
-                    let length = line_index.utf16_len(idx, end);
-                    builder.push(line, col, length, token_type);
-                }
-                // Otherwise it's a stray marker (e.g. inside a block comment or
-                // a modifier); leave it untokenized.
-            }
-
-            // Line comment: -- ... OR YAML front matter: ---
-            '-' => {
-                let is_line_start =
-                    idx == 0 || content.as_bytes().get(idx.saturating_sub(1)) == Some(&b'\n');
-
-                if let Some(&(_, '-')) = chars.peek() {
-                    let start = idx;
-                    chars.next();
-
-                    // Check for YAML front matter (--- at start of line)
-                    if is_line_start {
-                        if let Some(&(_, '-')) = chars.peek() {
-                            chars.next();
-                            // This is ---, check if it's only dashes until end of line
-                            let mut is_yaml_delimiter = true;
-                            let mut end = idx + 3;
-
-                            while let Some(&(i, c)) = chars.peek() {
-                                if c == '\n' {
-                                    break;
-                                }
-                                if c != '-' && !c.is_whitespace() {
-                                    is_yaml_delimiter = false;
-                                }
-                                end = i + c.len_utf8();
-                                chars.next();
-                            }
-
-                            if is_yaml_delimiter {
-                                // Highlight the --- line as metadata
-                                let (line, col) = line_index.line_col(start as u32);
-                                let length = line_index.utf16_len(start, end);
-                                builder.push(line, col, length, TOKEN_METADATA_KEY);
-                                continue;
-                            }
-                        }
-                    }
-
-                    // Regular comment: --
-                    let mut end = idx + 2;
-                    while let Some(&(i, c)) = chars.peek() {
-                        if c == '\n' {
-                            break;
-                        }
-                        end = i + c.len_utf8();
-                        chars.next();
-                    }
-
-                    let (line, col) = line_index.line_col(start as u32);
-                    let length = line_index.utf16_len(start, end);
-                    builder.push(line, col, length, TOKEN_COMMENT);
-                }
-            }
-
-            // Section: = Section Name = (must start at beginning of line)
-            '=' => {
-                // Check if this is at the start of a line
-                let is_line_start =
-                    idx == 0 || content.as_bytes().get(idx.saturating_sub(1)) == Some(&b'\n');
-
-                if is_line_start {
-                    let start = idx;
-                    let mut end = idx + 1;
-                    let mut found_closing = false;
-
-                    while let Some(&(i, c)) = chars.peek() {
-                        if c == '\n' {
-                            break;
-                        }
-                        end = i + c.len_utf8();
-                        chars.next();
-                        if c == '=' {
-                            found_closing = true;
-                            break;
-                        }
-                    }
-
-                    if found_closing {
-                        let (line, col) = line_index.line_col(start as u32);
-                        let length = line_index.utf16_len(start, end);
-                        builder.push(line, col, length, TOKEN_SECTION);
-                    }
-                }
-            }
-
-            // Metadata: >> key: value
-            '>' => {
-                if let Some(&(_, '>')) = chars.peek() {
-                    let start = idx;
-                    chars.next();
-                    let mut end = idx + 2;
-
-                    // Read until end of line
-                    while let Some(&(i, c)) = chars.peek() {
-                        if c == '\n' {
-                            break;
-                        }
-                        end = i + c.len_utf8();
-                        chars.next();
-                    }
-
-                    let (line, col) = line_index.line_col(start as u32);
-                    let length = line_index.utf16_len(start, end);
-                    builder.push(line, col, length, TOKEN_METADATA_KEY);
-                }
-            }
-
-            _ => {}
+    for Highlight { range, kind } in highlight(&doc.content, Extensions::all()) {
+        // A token may not run over a line's end.
+        let mut start = range.start;
+        for part in doc.content[range].split_inclusive('\n') {
+            let end = start + part.trim_end_matches(['\r', '\n']).len();
+            let (line, column) = doc.line_index.line_utf16_col(start as u32);
+            let length = doc.line_index.utf16_len(start, end);
+            builder.push(line, column, length, token_type(kind));
+            start += part.len();
         }
     }
-
     builder.build()
 }
 
@@ -272,26 +138,96 @@ mod tests {
         get_semantic_tokens(&doc)
     }
 
+    /// Each token as its text and type, read back the way an editor does.
+    fn read(content: &str) -> Vec<(String, u32)> {
+        let lines: Vec<Vec<u16>> = content
+            .split('\n')
+            .map(|l| l.encode_utf16().collect())
+            .collect();
+        let (mut line, mut start) = (0, 0);
+        tokens(content)
+            .iter()
+            .map(|t| {
+                if t.delta_line > 0 {
+                    start = 0;
+                }
+                line += t.delta_line as usize;
+                start += t.delta_start as usize;
+                let text = &lines[line][start..start + t.length as usize];
+                (String::from_utf16(text).unwrap(), t.token_type)
+            })
+            .collect()
+    }
+
+    fn own(tokens: &[(&str, u32)]) -> Vec<(String, u32)> {
+        tokens.iter().map(|(s, t)| (s.to_string(), *t)).collect()
+    }
+
     #[test]
-    fn multi_word_ingredient_highlighted_as_one_token() {
+    fn multi_word_ingredient_is_highlighted_to_its_end() {
         // Regression for cooklang/CookVSCode#10: the highlight must span the
         // whole `@heavy whipping cream{1%cup}`, not stop at `@heavy`.
-        let toks = tokens("Chill @heavy whipping cream{1%cup}.");
-        assert_eq!(toks.len(), 1);
-        let t = &toks[0];
-        assert_eq!(t.token_type, TOKEN_INGREDIENT);
-        assert_eq!(t.delta_start, 6); // column of '@'
-        assert_eq!(t.length, "@heavy whipping cream{1%cup}".len() as u32);
+        assert_eq!(
+            read("Chill @heavy whipping cream{1%cup}."),
+            own(&[
+                ("@heavy whipping cream{", TOKEN_INGREDIENT),
+                ("1", TOKEN_QUANTITY),
+                ("%", TOKEN_INGREDIENT),
+                ("cup", TOKEN_UNIT),
+                ("}", TOKEN_INGREDIENT),
+            ])
+        );
     }
 
     #[test]
     fn lookahead_stops_at_next_marker() {
         // `@multi` is single-word; the `{}` belongs to `#tool`.
-        let toks = tokens("@multi word #tool{} end.");
-        assert_eq!(toks.len(), 2);
-        assert_eq!(toks[0].token_type, TOKEN_INGREDIENT);
-        assert_eq!(toks[0].length, "@multi".len() as u32);
-        assert_eq!(toks[1].token_type, TOKEN_COOKWARE);
-        assert_eq!(toks[1].length, "#tool{}".len() as u32);
+        assert_eq!(
+            read("@multi word #tool{} end."),
+            own(&[("@multi", TOKEN_INGREDIENT), ("#tool{}", TOKEN_COOKWARE)])
+        );
+    }
+
+    #[test]
+    fn tokens_start_at_the_marker_after_non_ascii_text() {
+        assert_eq!(
+            read("- 🍅 @toast{}"),
+            own(&[("@toast{}", TOKEN_INGREDIENT)])
+        );
+        assert_eq!(read("Жарить @лук{}"), own(&[("@лук{}", TOKEN_INGREDIENT)]));
+        assert_eq!(read("Crème, @sel{}"), own(&[("@sel{}", TOKEN_INGREDIENT)]));
+    }
+
+    #[test]
+    fn a_section_is_one_token() {
+        assert_eq!(
+            read("==Monday (2026-12-28)==\n"),
+            own(&[("==Monday (2026-12-28)==", TOKEN_SECTION)])
+        );
+    }
+
+    #[test]
+    fn a_comment_over_lines_has_a_token_on_each() {
+        assert_eq!(
+            read("Mix [- one\r\n\r\n  two -] @salt"),
+            own(&[
+                ("[- one", TOKEN_COMMENT),
+                ("  two -]", TOKEN_COMMENT),
+                ("@salt", TOKEN_INGREDIENT),
+            ])
+        );
+    }
+
+    #[test]
+    fn front_matter_is_highlighted() {
+        assert_eq!(
+            read("---\ntitle: Щи\n---\n"),
+            own(&[
+                ("---", TOKEN_METADATA_KEY),
+                ("title", TOKEN_METADATA_KEY),
+                ("Щи", TOKEN_METADATA_VALUE),
+                ("---", TOKEN_METADATA_KEY),
+            ])
+        );
     }
 }

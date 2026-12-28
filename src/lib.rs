@@ -2,6 +2,7 @@ mod backend;
 mod completion;
 mod diagnostics;
 mod document;
+pub mod highlight;
 mod hover;
 pub mod lsp;
 mod semantic_tokens;
