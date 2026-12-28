@@ -105,6 +105,15 @@ Semantic token-based highlighting for:
 - **Go to Definition** - Jump to first use of ingredients
 - **Find References** - Find all uses of an ingredient
 
+## In an app
+
+The highlighting and the suggestions are also a library for iOS and Android, without the server: `highlightText` and `Suggester`. The app gives the text, the cursor, the paths of its recipes and the text of `aisle.conf`; nothing reads the disk. Offsets count UTF-16 units, as the text views do, and the parser runs without extensions.
+
+- **Swift:** the package `CooklangEditorSupport` from this repo.
+- **Kotlin:** `org.cooklang:cooklang-editor-support` from GitHub Packages.
+
+`scripts/build-swift.sh` and `scripts/build-kotlin.sh` build them here. In Rust, turn the default `server` feature off.
+
 ## Technology
 
 This language server is built with:
