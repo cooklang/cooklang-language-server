@@ -4,8 +4,8 @@ use crate::utils::line_index::LineIndex;
 
 /// Convert byte offsets to an LSP Range
 pub fn span_to_range(start: usize, end: usize, line_index: &LineIndex) -> Range {
-    let (start_line, start_col) = line_index.line_col(start as u32);
-    let (end_line, end_col) = line_index.line_col(end as u32);
+    let (start_line, start_col) = line_index.line_utf16_col(start as u32);
+    let (end_line, end_col) = line_index.line_utf16_col(end as u32);
     Range {
         start: Position {
             line: start_line,

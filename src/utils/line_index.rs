@@ -39,6 +39,13 @@ impl LineIndex {
         (line as u32, col)
     }
 
+    /// Convert byte offset to (line, column) with the column in UTF-16 code
+    /// units: what an LSP position holds.
+    pub fn line_utf16_col(&self, byte_offset: u32) -> (u32, u32) {
+        let (line, col) = self.line_col(byte_offset);
+        (line, self.utf8_to_utf16_col(line, col))
+    }
+
     /// Convert UTF-8 byte column to UTF-16 code unit column.
     pub fn utf8_to_utf16_col(&self, line: u32, utf8_col: u32) -> u32 {
         let line_start = self.line_starts.get(line as usize).copied().unwrap_or(0) as usize;
@@ -199,6 +206,14 @@ mod tests {
         assert_eq!(index.utf8_to_utf16_col(0, 0), 0); // A
         assert_eq!(index.utf8_to_utf16_col(0, 1), 1); // 🍳 start
         assert_eq!(index.utf8_to_utf16_col(0, 5), 3); // B (after 2-unit emoji)
+    }
+
+    #[test]
+    fn test_line_utf16_col() {
+        let index = LineIndex::new("a\nCafé🍳B");
+        assert_eq!(index.line_utf16_col(2), (1, 0)); // C
+        assert_eq!(index.line_utf16_col(7), (1, 4)); // 🍳, after a 2-byte é
+        assert_eq!(index.line_utf16_col(11), (1, 6)); // B, after a 4-byte 🍳
     }
 
     #[test]
