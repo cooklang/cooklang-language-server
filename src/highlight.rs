@@ -177,8 +177,8 @@ fn comments(text: &str, from: usize) -> Vec<Comment> {
                 goes_on: true,
             });
             at += line.len();
-        } else if rest.starts_with("[-") {
-            let close = rest[2..].find("-]").map(|i| 2 + i + 2);
+        } else if let Some(inside) = rest.strip_prefix("[-") {
+            let close = inside.find("-]").map(|i| 2 + i + 2);
             let end = at + close.unwrap_or(rest.len());
             found.push(Comment {
                 range: at..end,
