@@ -1,0 +1,20 @@
+// swift-tools-version:5.9
+// Written by the release workflow from scripts/Package.swift.template.
+
+import PackageDescription
+
+let package = Package(
+    name: "CooklangEditorSupport",
+    platforms: [.iOS(.v16)],
+    products: [
+        .library(name: "CooklangEditorSupport", targets: ["CooklangEditorSupport"]),
+    ],
+    targets: [
+        .target(name: "CooklangEditorSupport", dependencies: ["CooklangEditorSupportFFI"]),
+        .binaryTarget(
+            name: "CooklangEditorSupportFFI",
+            url: "https://github.com/cooklang/cooklang-language-server/releases/download/@VERSION_TAG@/CooklangEditorSupportFFI.xcframework.zip",
+            checksum: "@CHECKSUM@"
+        ),
+    ]
+)

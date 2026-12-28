@@ -7,10 +7,14 @@
 
 use std::ops::Range;
 
-use cooklang::parser::{Event, PullParser, Quantity};
+use cooklang::parser::{BlockKind, Event, PullParser, Quantity};
 use cooklang::{Extensions, Located, Span};
+use unicode_normalization::char::is_combining_mark;
+
+use crate::DocumentKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum HighlightKind {
     /// An ingredient's marker, name and braces.
     Ingredient,
@@ -26,7 +30,10 @@ pub enum HighlightKind {
     Note,
     /// A section's whole line.
     Section,
-    /// A key of the front matter or of a `>>` line, and the `---` fences.
+    /// A meal's name in a meal plan, with its colon: `Breakfast:`.
+    Meal,
+    /// A key of the front matter or of a `>>` line with its colon, and the
+    /// `---` fences.
     FrontMatterKey,
     FrontMatterValue,
     Comment,
@@ -41,7 +48,7 @@ pub struct Highlight {
 
 /// The parts of `text` that mean something, in order and never overlapping.
 /// Plain step text has none. A part can run over a line's end.
-pub fn highlight(text: &str, extensions: Extensions) -> Vec<Highlight> {
+pub fn highlight(text: &str, document: DocumentKind, extensions: Extensions) -> Vec<Highlight> {
     let front_matter = FrontMatter::find(text);
     let body_start = front_matter.as_ref().map_or(0, |f| f.end);
     let comments = comments(text, body_start);
@@ -57,8 +64,11 @@ pub fn highlight(text: &str, extensions: Extensions) -> Vec<Highlight> {
 
     // Where the last event ended: a section with no name has no place of its own.
     let mut last = body_start;
+    let mut starts_step = false;
     for event in PullParser::new(text, extensions) {
+        let is_first_in_step = std::mem::take(&mut starts_step);
         match event {
+            Event::Start(BlockKind::Step) => starts_step = true,
             Event::Ingredient(i) => {
                 last = i.span().end();
                 let note = i.note.as_ref().map(|n| n.span());
@@ -78,7 +88,14 @@ pub fn highlight(text: &str, extensions: Extensions) -> Vec<Highlight> {
                 last = t.span().end();
                 parts.component(HighlightKind::Timer, t.span(), t.quantity.as_ref(), None);
             }
-            Event::Text(t) => last = last.max(t.span().end()),
+            Event::Text(t) => {
+                last = last.max(t.span().end());
+                if is_first_in_step && document == DocumentKind::Menu {
+                    if let Some(meal) = meal_name(text, t.span().range()) {
+                        parts.add(meal, HighlightKind::Meal);
+                    }
+                }
+            }
             Event::Section { name } => {
                 let line = match name {
                     Some(name) => Some(line_at(text, name.span().start())),
@@ -92,7 +109,9 @@ pub fn highlight(text: &str, extensions: Extensions) -> Vec<Highlight> {
             Event::Metadata { key, value } => {
                 let line = line_at(text, key.span().start());
                 last = line.end;
-                parts.add(line.start..key.span().end(), HighlightKind::FrontMatterKey);
+                let end = key.span().end();
+                let colon = text[end..line.end].find(':').map_or(0, |at| at + 1);
+                parts.add(line.start..end + colon, HighlightKind::FrontMatterKey);
                 parts.add(value.span().range(), HighlightKind::FrontMatterValue);
             }
             _ => {}
@@ -218,6 +237,27 @@ fn nameless_section(text: &str, from: usize) -> Option<Range<usize>> {
     None
 }
 
+/// The meal's name a step's first text starts with, by the rule the Cook apps
+/// read a plan with: letters and spaces up to a colon, with hyphens and
+/// apostrophes only between letters. So "Petit-déjeuner:" is one, and
+/// "On day 2:" and "- Breakfast:" are not.
+fn meal_name(text: &str, step_text: Range<usize>) -> Option<Range<usize>> {
+    let colon = step_text.start + text[step_text.clone()].find(':')?;
+    let name = trimmed(text, step_text.start..colon);
+    let is_name = !name.is_empty()
+        && text[name.clone()]
+            .split(' ')
+            .filter(|word| !word.is_empty())
+            .flat_map(|word| word.split(['-', '\u{2010}', '\u{2011}', '\'', '\u{2019}']))
+            .all(|part| {
+                part.starts_with(char::is_alphabetic)
+                    && part
+                        .chars()
+                        .all(|c| c.is_alphabetic() || is_combining_mark(c))
+            });
+    is_name.then_some(name.start..colon + 1)
+}
+
 struct Parts<'a> {
     text: &'a str,
     comments: &'a [Comment],
@@ -299,9 +339,9 @@ impl Parts<'_> {
                 .or_else(|| content.ends_with(':').then(|| content.len() - 1));
             match colon {
                 Some(colon) => {
-                    let colon = range.start + colon;
-                    self.push(range.start..colon, HighlightKind::FrontMatterKey);
-                    self.push(colon + 1..range.end, HighlightKind::FrontMatterValue);
+                    let value = range.start + colon + 1;
+                    self.push(range.start..value, HighlightKind::FrontMatterKey);
+                    self.push(value..range.end, HighlightKind::FrontMatterValue);
                 }
                 None => self.push(range, HighlightKind::FrontMatterValue),
             }
@@ -316,7 +356,15 @@ mod tests {
     use super::*;
 
     fn parts(text: &str) -> Vec<(&str, HighlightKind)> {
-        highlight(text, Extensions::all())
+        parts_of(text, DocumentKind::Recipe, Extensions::all())
+    }
+
+    fn parts_of(
+        text: &str,
+        document: DocumentKind,
+        extensions: Extensions,
+    ) -> Vec<(&str, HighlightKind)> {
+        highlight(text, document, extensions)
             .into_iter()
             .map(|h| (&text[h.range], h.kind))
             .collect()
@@ -389,12 +437,12 @@ mod tests {
             ),
             [
                 ("---", FrontMatterKey),
-                ("title", FrontMatterKey),
+                ("title:", FrontMatterKey),
                 ("Week @home", FrontMatterValue),
                 ("# mine", Comment),
-                ("tags", FrontMatterKey),
+                ("tags:", FrontMatterKey),
                 ("- quick", FrontMatterValue),
-                ("source", FrontMatterKey),
+                ("source:", FrontMatterKey),
                 ("https://a.b", FrontMatterValue),
                 ("---", FrontMatterKey),
                 ("@salt", Ingredient),
@@ -403,10 +451,23 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_brace_shows() {
+        // As the parser reads it: up to the next brace, or the first word alone.
+        assert_eq!(
+            parts("Heat a #large pan{ for ~{5%min}")[0],
+            ("#large pan{", Cookware)
+        );
+        assert_eq!(
+            parts("Heat a #large pan{ for a while"),
+            [("#large", Cookware)]
+        );
+    }
+
+    #[test]
     fn old_metadata_lines_have_keys_and_values() {
         assert_eq!(
             parts(">> servings: 4\n"),
-            [(">> servings", FrontMatterKey), ("4", FrontMatterValue)]
+            [(">> servings:", FrontMatterKey), ("4", FrontMatterValue)]
         );
     }
 
@@ -415,6 +476,60 @@ mod tests {
         let found = parts("Add @{} then ~{} and @oil{1%tbsp}");
         assert!(found.contains(&("@oil{", Ingredient)), "{found:?}");
         assert!(found.contains(&("tbsp", Unit)), "{found:?}");
+    }
+
+    /// The same cases as the apps' own tests of the rule.
+    #[test]
+    fn meal_names() {
+        for (text, name) in [
+            ("Breakfast: \\\n- @egg{}", "Breakfast:"),
+            ("Petit-déjeuner: \\\n- @egg{}", "Petit-déjeuner:"),
+            ("Farmer’s lunch:", "Farmer’s lunch:"),
+            ("Завтрак: @яйцо{}", "Завтрак:"),
+        ] {
+            let found = parts_of(text, DocumentKind::Menu, Extensions::empty());
+            assert_eq!(found[0], (name, Meal), "{text}");
+            assert!(!parts(text).contains(&(name, Meal)), "only in a meal plan");
+        }
+        for text in [
+            "It is your first day.",
+            "On day 2: do X",
+            "- Breakfast: eggs",
+            "Leftovers - from Monday: soup",
+            ": eggs",
+            "@egg{} Breakfast: x",
+        ] {
+            let found = parts_of(text, DocumentKind::Menu, Extensions::empty());
+            assert!(!found.iter().any(|(_, k)| *k == Meal), "{text}: {found:?}");
+        }
+    }
+
+    /// What the apps show: their parser has no extensions.
+    #[test]
+    fn a_meal_plan_as_the_apps_read_it() {
+        let text = "---\ntitle: Week\n---\n\n==Monday (2026-12-28)==\n\n\
+            Breakfast: \\\n-- a note\n- @./Mains/Risotto{2%servings}\n- @toast{}(dry)\n\nDinner:\n";
+        assert_eq!(
+            parts_of(text, DocumentKind::Menu, Extensions::empty()),
+            [
+                ("---", FrontMatterKey),
+                ("title:", FrontMatterKey),
+                ("Week", FrontMatterValue),
+                ("---", FrontMatterKey),
+                ("==Monday (2026-12-28)==", Section),
+                ("Breakfast:", Meal),
+                ("-- a note", Comment),
+                ("@./Mains/Risotto{", Ingredient),
+                ("2", Amount),
+                ("%", Ingredient),
+                ("servings", Unit),
+                ("}", Ingredient),
+                ("@toast{}(", Ingredient),
+                ("dry", Note),
+                (")", Ingredient),
+                ("Dinner:", Meal),
+            ]
+        );
     }
 
     #[test]
@@ -440,7 +555,7 @@ mod tests {
             let start = &text[..end];
             for extensions in [Extensions::all(), Extensions::empty()] {
                 let mut last = 0;
-                for h in highlight(start, extensions) {
+                for h in highlight(start, DocumentKind::Menu, extensions) {
                     assert!(
                         h.range.start >= last && !h.range.is_empty(),
                         "{start:?} {h:?}"

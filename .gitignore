@@ -1,1 +1,7 @@
 /target
+/bindings
+/android/src
+/android/build
+/android/.gradle
+/android/gradle
+/android/gradlew*
