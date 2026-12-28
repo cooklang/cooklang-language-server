@@ -17,9 +17,56 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Both are built before anything is tagged or published. They hold nothing of
+  # the version, so building them from the commit before the version bump is fine.
+  swift:
+    name: Swift bindings
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    outputs:
+      checksum: ${{ steps.package.outputs.checksum }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - name: Build
+        run: ./scripts/build-swift.sh
+
+      - name: Package
+        id: package
+        run: |
+          cd bindings/swift
+          zip -qry CooklangEditorSupportFFI.xcframework.zip CooklangEditorSupportFFI.xcframework
+          echo "checksum=$(swift package compute-checksum CooklangEditorSupportFFI.xcframework.zip)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: swift
+          path: |
+            bindings/swift/CooklangEditorSupportFFI.xcframework.zip
+            bindings/swift/Sources
+
+  kotlin:
+    name: Kotlin bindings
+    permissions:
+      contents: read
+    uses: ./.github/workflows/kotlin.yml
+
   release:
     name: Release
+    needs: [swift, kotlin]
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     permissions:
       contents: write
       # Required by crates-io-auth-action for OIDC trusted publishing.
@@ -74,6 +121,26 @@ jobs:
           cargo update -p cooklang-language-server
           grep -m1 '^version' Cargo.toml
 
+      # Swift Package Manager reads the package from the tagged commit.
+      - name: Download the Swift bindings
+        uses: actions/download-artifact@v8
+        with:
+          name: swift
+          path: swift-bindings
+
+      - name: Write the Swift package
+        env:
+          VERSION_TAG: ${{ steps.version.outputs.version_tag }}
+          CHECKSUM: ${{ needs.swift.outputs.checksum }}
+        run: |
+          rm -rf Sources
+          mv swift-bindings/Sources Sources
+          mv swift-bindings/CooklangEditorSupportFFI.xcframework.zip "$RUNNER_TEMP/"
+          rm -r swift-bindings
+          sed -e "s/@VERSION_TAG@/${VERSION_TAG}/" -e "s/@CHECKSUM@/${CHECKSUM}/" \
+            scripts/Package.swift.template > Package.swift
+          cat Package.swift
+
       - name: Verify
         run: |
           cargo fmt --check
@@ -88,7 +155,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock
+          git add Cargo.toml Cargo.lock Package.swift Sources
           git commit -m "chore(release): ${{ steps.version.outputs.version }}"
           git push origin HEAD:main
 
@@ -106,6 +173,7 @@ jobs:
           tag_name: ${{ steps.version.outputs.version_tag }}
           name: Release ${{ steps.version.outputs.version_tag }}
           generate_release_notes: true
+          files: ${{ runner.temp }}/CooklangEditorSupportFFI.xcframework.zip
 
       # Trusted publishing: no CARGO_REGISTRY_TOKEN secret needed, but the crate
       # must have this repo + workflow registered as a Trusted Publisher on
@@ -122,3 +190,41 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish
+
+  publish-android:
+    name: Publish the Android library
+    needs: release
+    if: ${{ github.event.inputs.dry_run != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Download the module's sources
+        uses: actions/download-artifact@v8
+        with:
+          name: android-src
+          path: android/src
+
+      - name: Setup JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.5'
+
+      - name: Publish to GitHub Packages
+        working-directory: android
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: gradle publish --no-daemon -Pversion="${{ needs.release.outputs.version }}"
