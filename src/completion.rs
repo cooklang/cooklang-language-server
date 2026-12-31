@@ -368,7 +368,7 @@ fn fuzzy_match(query: &str, target: &str) -> bool {
         }
         // Non-final segments must prefix-match a target segment in order
         let mut found = false;
-        while t_idx < target_segments.len() {
+        while t_idx + 1 < target_segments.len() {
             if target_segments[t_idx].starts_with(q_seg) {
                 t_idx += 1;
                 found = true;
@@ -764,6 +764,10 @@ mod tests {
         // Directory prefix + fuzzy filename
         assert!(fuzzy_match("./sauces/hol", "./sauces/hollandaise"));
         assert!(fuzzy_match("./sauces/b", "./sauces/bechamel"));
+        // A filename cannot also match a directory segment.
+        assert!(fuzzy_match("./sauces/", "./sauces/bechamel"));
+        assert!(!fuzzy_match("./sauces/", "./sauces"));
+        assert!(!fuzzy_match("./sauces/s", "./sauces"));
         // Wrong directory excludes results
         assert!(!fuzzy_match("./sauces/p", "./pancakes"));
         // Subsequence within filename
